@@ -41,9 +41,10 @@ type Server struct {
 	aliasRefresh   sync.Map // accountID -> struct{}: 正在后台刷新别名列表
 	folderTTL      time.Duration
 	messageTTL     time.Duration
-	apiToken       string
-	publicURL      string
-	pickups        *pickupStore
+	apiToken            string
+	publicURL           string
+	pickups             *pickupStore
+	fetchSharedMessages func(target pickupTarget, limit, days int, body bool) ([]mail.Message, string, error)
 }
 
 type responseCache struct {

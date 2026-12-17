@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
@@ -29,21 +30,24 @@ import (
 )
 
 const (
-	IMAPServer = "imap.mail.me.com"
-	IMAPPort   = 993
+	IMAPServer       = "imap.mail.me.com"
+	IMAPPort         = 993
+	maxHTMLBodyBytes = 512 * 1024
 )
 
 // Message 是一封邮件的摘要信息。
 type Message struct {
-	ID      string `json:"id"`
-	UID     string `json:"uid,omitempty"`
-	Folder  string `json:"folder,omitempty"`
-	From    string `json:"from"`
-	To      string `json:"to"`
-	Subject string `json:"subject"`
-	Date    string `json:"date"`
-	Preview string `json:"preview"`
-	Unread  *bool  `json:"unread,omitempty"`
+	ID      string   `json:"id"`
+	UID     string   `json:"uid,omitempty"`
+	Folder  string   `json:"folder,omitempty"`
+	From    string   `json:"from"`
+	To      string   `json:"to"`
+	Subject string   `json:"subject"`
+	Date    string   `json:"date"`
+	Preview string   `json:"preview"`
+	HTML    string   `json:"html,omitempty"`
+	Links   []string `json:"links,omitempty"`
+	Unread  *bool    `json:"unread,omitempty"`
 	match   string
 }
 
@@ -493,8 +497,10 @@ func (c *Client) fetchPickup(fetch func(*imap.SeqSet, []imap.FetchItem, chan *im
 		}
 		message := toMessageSummary(item, folder)
 		if includeBody {
-			if body, err := readBody(parsed); err == nil {
-				message.Preview = strings.TrimSpace(body)
+			if parts, err := readBodyParts(parsed); err == nil {
+				message.Preview = parts.Text
+				message.HTML = parts.HTML
+				message.Links = parts.Links
 			}
 		}
 		messages = append(messages, message)
@@ -620,9 +626,11 @@ func (c *Client) GetFullBatchInFolder(folder string, uids []uint32) ([]*FullMess
 		full := &FullMessage{Message: message}
 		if r := msg.GetBody(section); r != nil {
 			if em, err := mail.ReadMessage(r); err == nil {
-				if body, err := readBody(em); err == nil {
-					full.Body = strings.TrimSpace(body)
-					full.Preview = full.Body
+				if parts, err := readBodyParts(em); err == nil {
+					full.Body = parts.Text
+					full.Preview = parts.Text
+					full.HTML = parts.HTML
+					full.Links = parts.Links
 				}
 				full.ContentType = em.Header.Get("Content-Type")
 			}
@@ -688,13 +696,15 @@ func toMessageSummary(msg *imap.Message, folder string) Message {
 	return toMessage(msg, folder)
 }
 
-// toMessageWithBody 在 toMessage 基础上解析正文填充 Preview(供 OTP 提取)。
+// toMessageWithBody 在 toMessage 基础上解析正文填充 Preview、HTML 和 Links(供 OTP/魔法链接提取)。
 func toMessageWithBody(msg *imap.Message, folder string) Message {
 	m := toMessage(msg, folder)
 	if r := msg.GetBody(&imap.BodySectionName{}); r != nil {
 		if em, err := mail.ReadMessage(r); err == nil {
-			if body, err := readBody(em); err == nil {
-				m.Preview = strings.TrimSpace(body)
+			if parts, err := readBodyParts(em); err == nil {
+				m.Preview = parts.Text
+				m.HTML = parts.HTML
+				m.Links = parts.Links
 			}
 			m.match = strings.Join([]string{
 				m.From,
@@ -918,15 +928,55 @@ var (
 	htmlScriptBlock   = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
 	htmlNoscriptBlock = regexp.MustCompile(`(?is)<noscript[^>]*>.*?</noscript>`)
 	htmlTag           = regexp.MustCompile(`<[^>]+>`)
+	htmlAnchorHref    = regexp.MustCompile(`(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>]+))`)
+	rawHTTPURL        = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 	blankLines        = regexp.MustCompile(`\n{3,}`)
 )
 
-// readBody 读取邮件正文,优先 text/plain,其次从 HTML 提取纯文本。
-func readBody(msg *mail.Message) (string, error) {
-	return readMIMEBody(msg.Header, msg.Body)
+type parsedBody struct {
+	Text  string
+	HTML  string
+	Links []string
 }
 
-func readMIMEBody(header mail.Header, body io.Reader) (string, error) {
+type mimeBodyParts struct {
+	plain string
+	html  string
+	other string
+}
+
+// readBody 读取邮件正文,优先 text/plain,其次从 HTML 提取纯文本。
+func readBody(msg *mail.Message) (string, error) {
+	parts, err := readBodyParts(msg)
+	if err != nil {
+		return "", err
+	}
+	return parts.Text, nil
+}
+
+// readBodyParts 解析邮件正文,同时保留纯文本、原始 HTML 及提取的链接列表。
+func readBodyParts(msg *mail.Message) (parsedBody, error) {
+	collected, err := collectMIMEBody(msg.Header, msg.Body)
+	if err != nil {
+		return parsedBody{}, err
+	}
+	text := strings.TrimSpace(collected.plain)
+	if text == "" && collected.html != "" {
+		text = stripHTML(collected.html)
+	}
+	if text == "" {
+		text = strings.TrimSpace(collected.other)
+	}
+	rawHTML := strings.TrimSpace(collected.html)
+	links := extractLinks(rawHTML, collected.plain)
+	return parsedBody{
+		Text:  text,
+		HTML:  truncateUTF8(rawHTML, maxHTMLBodyBytes),
+		Links: links,
+	}, nil
+}
+
+func collectMIMEBody(header mail.Header, body io.Reader) (mimeBodyParts, error) {
 	ct := header.Get("Content-Type")
 	mediaType, params, err := mime.ParseMediaType(ct)
 	if err != nil {
@@ -937,26 +987,29 @@ func readMIMEBody(header mail.Header, body io.Reader) (string, error) {
 	if strings.HasPrefix(mediaType, "multipart/") {
 		boundary := params["boundary"]
 		if boundary == "" {
-			return "", fmt.Errorf("multipart 邮件缺少 boundary")
+			return mimeBodyParts{}, fmt.Errorf("multipart 邮件缺少 boundary")
 		}
-		return readMultipartBody(body, boundary)
+		return collectMultipartBody(body, boundary)
 	}
 
 	raw, err := io.ReadAll(decodeTransfer(header.Get("Content-Transfer-Encoding"), body))
 	if err != nil {
-		return "", err
+		return mimeBodyParts{}, err
 	}
 	text := decodeBodyCharset(raw, ct)
-	if mediaType == "text/html" {
-		return stripHTML(text), nil
+	switch mediaType {
+	case "", "text/plain":
+		return mimeBodyParts{plain: text}, nil
+	case "text/html":
+		return mimeBodyParts{html: text}, nil
+	default:
+		return mimeBodyParts{other: text}, nil
 	}
-	return text, nil
 }
 
-func readMultipartBody(body io.Reader, boundary string) (string, error) {
+func collectMultipartBody(body io.Reader, boundary string) (mimeBodyParts, error) {
 	mr := multipart.NewReader(body, boundary)
-	var firstText string
-	var htmlFallback string
+	var out mimeBodyParts
 
 	for {
 		part, err := mr.NextPart()
@@ -964,7 +1017,10 @@ func readMultipartBody(body io.Reader, boundary string) (string, error) {
 			break
 		}
 		if err != nil {
-			return "", err
+			if out.plain == "" && out.html == "" && out.other == "" {
+				return mimeBodyParts{}, err
+			}
+			break
 		}
 
 		disposition, _, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
@@ -978,31 +1034,102 @@ func readMultipartBody(body io.Reader, boundary string) (string, error) {
 			part.Close()
 			continue
 		}
-		text, err := readMIMEBody(mail.Header(part.Header), part)
+
+		sub, err := collectMIMEBody(mail.Header(part.Header), part)
+		part.Close()
 		if err != nil {
 			continue
 		}
-		text = strings.TrimSpace(text)
-		if text == "" {
-			continue
+		if out.plain == "" && strings.TrimSpace(sub.plain) != "" {
+			out.plain = sub.plain
 		}
-
-		if strings.HasPrefix(partType, "text/plain") {
-			return text, nil
+		if out.html == "" && strings.TrimSpace(sub.html) != "" {
+			out.html = sub.html
 		}
-		if strings.HasPrefix(partType, "text/html") && htmlFallback == "" {
-			htmlFallback = text
-			continue
-		}
-		if firstText == "" {
-			firstText = text
+		if out.other == "" && strings.TrimSpace(sub.other) != "" {
+			out.other = sub.other
 		}
 	}
 
-	if htmlFallback != "" {
-		return htmlFallback, nil
+	return out, nil
+}
+
+func extractLinks(rawHTML, plain string) []string {
+	var links []string
+	seen := make(map[string]struct{})
+	add := func(raw string, trimPunct bool) {
+		u := strings.TrimSpace(stdhtml.UnescapeString(raw))
+		if trimPunct {
+			u = trimURLTrailingPunct(u)
+		}
+		lower := strings.ToLower(u)
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			return
+		}
+		schemeEnd := strings.Index(u, "://") + 3
+		if schemeEnd >= len(u) || strings.HasPrefix(u[schemeEnd:], "/") {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		links = append(links, u)
 	}
-	return firstText, nil
+
+	if rawHTML != "" {
+		for _, m := range htmlAnchorHref.FindAllStringSubmatch(rawHTML, -1) {
+			href := m[1]
+			if href == "" {
+				href = m[2]
+			}
+			if href == "" {
+				href = m[3]
+			}
+			add(href, false)
+		}
+	}
+	if plain != "" {
+		for _, m := range rawHTTPURL.FindAllString(plain, -1) {
+			add(m, true)
+		}
+	}
+	if rawHTML != "" {
+		for _, m := range rawHTTPURL.FindAllString(rawHTML, -1) {
+			add(m, true)
+		}
+	}
+	return links
+}
+
+func trimURLTrailingPunct(u string) string {
+	for len(u) > 0 {
+		last := u[len(u)-1]
+		switch last {
+		case '.', ',', ';', ':', '!', '?', '>', ']':
+			u = u[:len(u)-1]
+		case ')':
+			if strings.Count(u, "(") < strings.Count(u, ")") {
+				u = u[:len(u)-1]
+			} else {
+				return u
+			}
+		default:
+			return u
+		}
+	}
+	return u
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.ValidString(s[:end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func decodeTransfer(encoding string, body io.Reader) io.Reader {
