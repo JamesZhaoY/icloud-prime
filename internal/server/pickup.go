@@ -250,6 +250,9 @@ func activePickupAlias(aliases []hme.Alias, target pickupTarget) bool {
 }
 
 func (s *Server) sharedMessages(target pickupTarget, limit, days int, body bool) ([]icloudmail.Message, string, error) {
+	if s.fetchSharedMessages != nil {
+		return s.fetchSharedMessages(target, limit, days, body)
+	}
 	if client, err := s.mgr.MailClient(target.AccountID); err == nil {
 		if err := client.Connect(); err == nil {
 			defer client.Disconnect()

@@ -2,8 +2,10 @@ package mail
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	netmail "net/mail"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -166,5 +168,209 @@ func TestToMessageSummaryDoesNotReadFetchedBody(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "Code 123456") {
 		t.Fatalf("expected body literal to remain unread, got %q", string(raw))
+	}
+}
+
+func TestReadBodyPartsMultipartAlternativeExtractsHTMLAndMagicLinks(t *testing.T) {
+	raw := strings.Join([]string{
+		`Content-Type: multipart/mixed; boundary="outer-boundary"`,
+		"",
+		"--outer-boundary",
+		`Content-Type: multipart/alternative; boundary="alt-boundary"`,
+		"",
+		"--alt-boundary",
+		`Content-Type: text/plain; charset=UTF-8`,
+		"",
+		"Sign in to Sakana AI",
+		"Visit https://sakana.ai/help.",
+		"--alt-boundary",
+		`Content-Type: multipart/related; boundary="rel-boundary"`,
+		"",
+		"--rel-boundary",
+		`Content-Type: text/html; charset=UTF-8`,
+		`Content-Transfer-Encoding: quoted-printable`,
+		"",
+		`<html><body><p>Click below:</p><a href=3D"https://auth.sakana.ai/__/auth/action?mode=3DsignIn&amp;oobCode=3Dabc123">Sign in to Sakana AI</a><a href=3D"https://auth.sakana.ai/__/auth/action?mode=3DsignIn&amp;oobCode=3Dabc123">Duplicate</a><a href=3D"mailto:support@sakana.ai">Mail</a></body></html>`,
+		"--rel-boundary--",
+		"--alt-boundary--",
+		"--outer-boundary",
+		`Content-Type: text/html; charset=UTF-8`,
+		`Content-Disposition: attachment; filename="ignored.html"`,
+		"",
+		`<a href="https://ignored.example.com/attachment">Ignored</a>`,
+		"--outer-boundary--",
+	}, "\r\n")
+
+	msg, err := netmail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("read message: %v", err)
+	}
+
+	parts, err := readBodyParts(msg)
+	if err != nil {
+		t.Fatalf("readBodyParts: %v", err)
+	}
+
+	wantText := "Sign in to Sakana AI\r\nVisit https://sakana.ai/help."
+	if parts.Text != wantText {
+		t.Fatalf("unexpected text: got %q, want %q", parts.Text, wantText)
+	}
+	if !strings.Contains(parts.HTML, `href="https://auth.sakana.ai/__/auth/action?mode=signIn&amp;oobCode=abc123"`) {
+		t.Fatalf("expected decoded HTML to contain anchor href, got %q", parts.HTML)
+	}
+	wantLinks := []string{
+		"https://auth.sakana.ai/__/auth/action?mode=signIn&oobCode=abc123",
+		"https://sakana.ai/help",
+	}
+	if !reflect.DeepEqual(parts.Links, wantLinks) {
+		t.Fatalf("unexpected links:\ngot:  %#v\nwant: %#v", parts.Links, wantLinks)
+	}
+}
+
+func TestReadBodyPartsPureHTMLMagicLink(t *testing.T) {
+	raw := strings.Join([]string{
+		`Content-Type: text/html; charset=UTF-8`,
+		"",
+		`<html><body><p>Confirm your login:</p><p><a href="https://claude.ai/magic-link?token=xyz&amp;next=%2Fchat">Sign in to Claude</a></p></body></html>`,
+	}, "\r\n")
+
+	msg, err := netmail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("read message: %v", err)
+	}
+
+	parts, err := readBodyParts(msg)
+	if err != nil {
+		t.Fatalf("readBodyParts: %v", err)
+	}
+
+	if parts.Text != "Confirm your login:\nSign in to Claude" {
+		t.Fatalf("unexpected fallback text: %q", parts.Text)
+	}
+	if !strings.Contains(parts.HTML, "https://claude.ai/magic-link") {
+		t.Fatalf("expected raw HTML preserved, got %q", parts.HTML)
+	}
+	wantLinks := []string{"https://claude.ai/magic-link?token=xyz&next=%2Fchat"}
+	if !reflect.DeepEqual(parts.Links, wantLinks) {
+		t.Fatalf("unexpected links: got %#v, want %#v", parts.Links, wantLinks)
+	}
+}
+
+func TestToMessageWithBodyPopulatesHTMLAndLinks(t *testing.T) {
+	rawMail := strings.Join([]string{
+		`From: Sakana AI <noreply@sakana.ai>`,
+		`To: alias@icloud.com`,
+		`Subject: Sign in to Sakana AI`,
+		`Content-Type: multipart/alternative; boundary="b1"`,
+		"",
+		"--b1",
+		`Content-Type: text/plain; charset=UTF-8`,
+		"",
+		"Sign in to Sakana AI",
+		"--b1",
+		`Content-Type: text/html; charset=UTF-8`,
+		"",
+		`<a href="https://sakana.example/login?mode=signIn&amp;oobCode=tok1">Sign in to Sakana AI</a>`,
+		"--b1--",
+	}, "\r\n")
+
+	section := &imap.BodySectionName{}
+	imapMsg := &imap.Message{
+		Uid: 6833,
+		Envelope: &imap.Envelope{
+			Subject: "Sign in to Sakana AI",
+			Date:    time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC),
+			From:    []*imap.Address{{MailboxName: "noreply", HostName: "sakana.ai"}},
+			To:      []*imap.Address{{MailboxName: "alias", HostName: "icloud.com"}},
+		},
+		Body: map[*imap.BodySectionName]imap.Literal{
+			section: bytes.NewBufferString(rawMail),
+		},
+	}
+
+	got := toMessageWithBody(imapMsg, "INBOX")
+	if got.Preview != "Sign in to Sakana AI" {
+		t.Fatalf("unexpected preview: %q", got.Preview)
+	}
+	if !strings.Contains(got.HTML, "oobCode=tok1") {
+		t.Fatalf("expected HTML to be populated, got %q", got.HTML)
+	}
+	wantLinks := []string{"https://sakana.example/login?mode=signIn&oobCode=tok1"}
+	if !reflect.DeepEqual(got.Links, wantLinks) {
+		t.Fatalf("unexpected links: got %#v, want %#v", got.Links, wantLinks)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatalf("unmarshal message: %v", err)
+	}
+	if _, ok := payload["html"]; !ok {
+		t.Fatalf("expected json to include html field: %s", encoded)
+	}
+	if _, ok := payload["links"]; !ok {
+		t.Fatalf("expected json to include links field: %s", encoded)
+	}
+}
+
+func TestFetchPickupPopulatesHTMLAndLinks(t *testing.T) {
+	rawMail := strings.Join([]string{
+		`From: Sakana AI <noreply@sakana.ai>`,
+		`To: alias@icloud.com`,
+		`Subject: Sign in to Sakana AI`,
+		`Content-Type: multipart/alternative; boundary="b2"`,
+		"",
+		"--b2",
+		`Content-Type: text/plain; charset=UTF-8`,
+		"",
+		"Sign in to Sakana AI",
+		"--b2",
+		`Content-Type: text/html; charset=UTF-8`,
+		"",
+		`<a href="https://sakana.example/auth?mode=signIn&amp;oobCode=pickup99">Sign in</a>`,
+		"--b2--",
+	}, "\r\n")
+
+	c := &Client{}
+	seqset := new(imap.SeqSet)
+	seqset.AddNum(6833)
+	since := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	messages, err := c.fetchPickup(func(_ *imap.SeqSet, _ []imap.FetchItem, ch chan *imap.Message) error {
+		defer close(ch)
+		sec := &imap.BodySectionName{}
+		ch <- &imap.Message{
+			Uid:          6833,
+			InternalDate: time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC),
+			Envelope: &imap.Envelope{
+				Subject: "Sign in to Sakana AI",
+				Date:    time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC),
+				From:    []*imap.Address{{MailboxName: "noreply", HostName: "sakana.ai"}},
+				To:      []*imap.Address{{MailboxName: "alias", HostName: "icloud.com"}},
+			},
+			Body: map[*imap.BodySectionName]imap.Literal{
+				sec: bytes.NewBufferString(rawMail),
+			},
+		}
+		return nil
+	}, seqset, "INBOX", "alias@icloud.com", since, true)
+	if err != nil {
+		t.Fatalf("fetchPickup: %v", err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(messages))
+	}
+	if messages[0].Preview != "Sign in to Sakana AI" {
+		t.Fatalf("unexpected preview: %q", messages[0].Preview)
+	}
+	if !strings.Contains(messages[0].HTML, "oobCode=pickup99") {
+		t.Fatalf("expected HTML populated, got %q", messages[0].HTML)
+	}
+	wantLinks := []string{"https://sakana.example/auth?mode=signIn&oobCode=pickup99"}
+	if !reflect.DeepEqual(messages[0].Links, wantLinks) {
+		t.Fatalf("unexpected links: got %#v, want %#v", messages[0].Links, wantLinks)
 	}
 }

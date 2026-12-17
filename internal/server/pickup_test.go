@@ -174,3 +174,89 @@ func TestPickupPageShowsUTC8Time(t *testing.T) {
 		t.Fatalf("pickup page time not shown in UTC+8; want %q in:\n%s", want, output.String())
 	}
 }
+
+func TestPickupPageDoesNotRenderRawHTML(t *testing.T) {
+	var output bytes.Buffer
+	err := pickupPageTemplate.Execute(&output, pickupPageData{
+		Alias: "example@icloud.com", Limit: 1, Days: 7,
+		Messages: []icloudmail.Message{{
+			Subject: "Sign in",
+			Preview: "Sign in to Sakana AI",
+			HTML:    `<script>alert("xss")</script><a href="https://sakana.example/auth">Sign in</a>`,
+			Links:   []string{"https://sakana.example/auth"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := output.String()
+	if strings.Contains(page, `<script>alert("xss")</script>`) || strings.Contains(page, `alert("xss")`) {
+		t.Fatalf("pickup page must not render raw message HTML:\n%s", page)
+	}
+}
+
+func TestSharedPickupJSONReturnsHTMLAndLinks(t *testing.T) {
+	srv := newCreateJobTestServer(t)
+	account, err := srv.mgr.AddAccount("Pickup JSON test", "", "icloud.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.OpenPickupStore(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	srv.setCachedAliases(account.ID, []hme.Alias{{Email: "alias@icloud.com", Active: true}})
+	secrets, err := srv.issuePickupURLs([]pickupTarget{makePickupTarget(account.ID, "alias@icloud.com")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := secrets[makePickupTarget(account.ID, "alias@icloud.com")]
+
+	var gotBodyFlag bool
+	srv.fetchSharedMessages = func(target pickupTarget, limit, days int, body bool) ([]icloudmail.Message, string, error) {
+		gotBodyFlag = body
+		return []icloudmail.Message{{
+			ID:      "INBOX:6833",
+			UID:     "6833",
+			Folder:  "INBOX",
+			From:    "noreply@sakana.ai",
+			To:      target.Alias,
+			Subject: "Sign in to Sakana AI",
+			Preview: "Sign in to Sakana AI",
+			HTML:    `<a href="https://sakana.example/auth?mode=signIn&amp;oobCode=xyz">Sign in to Sakana AI</a>`,
+			Links:   []string{"https://sakana.example/auth?mode=signIn&oobCode=xyz"},
+		}}, "imap", nil
+	}
+
+	req := localRequest(http.MethodGet, "/api/pickup/"+secret+"?body=1&format=json", nil)
+	resp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+	if !gotBodyFlag {
+		t.Fatal("expected body=1 to pass includeBody=true")
+	}
+
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Alias    string               `json:"alias"`
+			Count    int                  `json:"count"`
+			Method   string               `json:"method"`
+			Messages []icloudmail.Message `json:"messages"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !payload.Success || len(payload.Data.Messages) != 1 {
+		t.Fatalf("unexpected response payload: %+v", payload)
+	}
+	msg := payload.Data.Messages[0]
+	if !strings.Contains(msg.HTML, "oobCode=xyz") {
+		t.Fatalf("expected html in pickup json response, got %q", msg.HTML)
+	}
+	if len(msg.Links) != 1 || msg.Links[0] != "https://sakana.example/auth?mode=signIn&oobCode=xyz" {
+		t.Fatalf("unexpected links in pickup json response: %#v", msg.Links)
+	}
+}
