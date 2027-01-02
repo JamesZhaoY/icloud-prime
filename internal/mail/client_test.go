@@ -452,8 +452,8 @@ func TestFindByRecipientSingleORSearchAndEmptyFolderEarlyExit(t *testing.T) {
 	for _, cmd := range commands {
 		if strings.Contains(cmd, "UID SEARCH") {
 			searchCount++
-			if !strings.Contains(cmd, "OR") || !strings.Contains(strings.ToLower(cmd), strings.ToLower(applePickupHeader)) {
-				t.Fatalf("expected single compound OR search with %s, got: %s", applePickupHeader, cmd)
+			if !strings.Contains(cmd, "TO ") || strings.Contains(cmd, " OR ") {
+				t.Fatalf("expected single indexed TO search without Apple-failing OR, got: %s", cmd)
 			}
 		}
 		if strings.Contains(cmd, "UID FETCH") {
@@ -497,8 +497,8 @@ func TestFindByRecipientFallbackHeaderFirstOnlyFetchesMatchedBodies(t *testing.T
 						fmt.Fprintf(remote, "* 3 EXISTS\r\n%s OK [READ-ONLY] selected\r\n", fields[0])
 					case "UID":
 						if fields[2] == "SEARCH" {
-							if strings.Contains(line, "OR") {
-								// 首次收件人搜索未命中，触发兜底
+							if strings.Contains(line, " TO ") {
+								// 首次收件人 TO 搜索未命中，触发兜底
 								fmt.Fprintf(remote, "* SEARCH\r\n%s OK searched\r\n", fields[0])
 							} else {
 								// SINCE 搜索返回 2 条近期候选 UID

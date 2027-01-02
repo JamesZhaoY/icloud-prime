@@ -436,28 +436,15 @@ func (c *Client) findByRecipientInMailbox(recipient string, folder string, limit
 }
 
 func (c *Client) searchRecipientUIDs(recipient string, days int) ([]uint32, error) {
-	to := imap.NewSearchCriteria()
-	to.Header.Add("To", recipient)
-	hme := imap.NewSearchCriteria()
-	hme.Header.Add(applePickupHeader, recipient)
-	combined := &imap.SearchCriteria{
-		Or: [][2]*imap.SearchCriteria{{to, hme}},
-	}
+	// Apple IMAP (imap.mail.me.com) 在大收件箱上对 OR (TO ...) (HEADER X-iCloud-HME ...)
+	// 会返回 NO [UNAVAILABLE] Internal server error，且同一连接累计 5 次 NO 后会触发约 6 秒惩罚延迟。
+	// 直接使用服务端索引的 TO + SINCE 检索始终返回 OK；若极少数邮件剥离了 To 头，则由两阶段头兜底按 X-iCloud-HME 匹配。
+	criteria := imap.NewSearchCriteria()
+	criteria.Header.Add("To", recipient)
 	if days > 0 {
-		combined.Since = time.Now().AddDate(0, 0, -days)
+		criteria.Since = time.Now().AddDate(0, 0, -days)
 	}
-	uids, err := c.cli.UidSearch(combined)
-	if err == nil {
-		return uids, nil
-	}
-
-	// 部分兼容层不支持 OR 搜索时降级为单条 TO 搜索
-	fallback := imap.NewSearchCriteria()
-	fallback.Header.Add("To", recipient)
-	if days > 0 {
-		fallback.Since = time.Now().AddDate(0, 0, -days)
-	}
-	return c.cli.UidSearch(fallback)
+	return c.cli.UidSearch(criteria)
 }
 
 // fallbackFindByRecipient 在服务端收件人搜索未命中时，避免重复 SELECT 和无差别下载完整正文：
@@ -617,12 +604,12 @@ func (c *Client) pickupInFolder(folder, recipient string, limit, days int, inclu
 	if mailbox.Messages == 0 {
 		return nil, nil
 	}
-	to := imap.NewSearchCriteria()
-	to.Header.Add("To", recipient)
-	forwarded := imap.NewSearchCriteria()
-	forwarded.Header.Add(applePickupHeader, recipient)
 	since := time.Now().AddDate(0, 0, -days)
-	search := &imap.SearchCriteria{Since: since, Or: [][2]*imap.SearchCriteria{{to, forwarded}}}
+	// Apple IMAP 在大收件箱上对 OR (TO ...) (HEADER X-iCloud-HME ...) 会报错 NO [UNAVAILABLE]
+	// 并对连接池长连接触发 ~6s 惩罚延迟，因此优先使用服务端索引的 TO + SINCE；未命中再走两阶段头校验覆盖 X-iCloud-HME。
+	search := imap.NewSearchCriteria()
+	search.Header.Add("To", recipient)
+	search.Since = since
 	uids, err := c.cli.UidSearch(search)
 	if err == nil && len(uids) > 0 {
 		sort.Slice(uids, func(left, right int) bool { return uids[left] < uids[right] })
