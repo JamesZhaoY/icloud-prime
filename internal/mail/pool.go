@@ -13,8 +13,8 @@ import (
 const (
 	// DefaultPoolIdleTimeout 是空闲 IMAP 连接的保留时长。
 	DefaultPoolIdleTimeout = 3 * time.Minute
-	// DefaultPoolMaxIdle 是每个账号最多保留的空闲连接数。
-	DefaultPoolMaxIdle = 2
+	// DefaultPoolMaxIdle 是每个账号最多保留的空闲连接数(支持 INBOX/Junk 并行复温)。
+	DefaultPoolMaxIdle = 4
 	// poolProbeAfter 空闲超过该时长的连接在复用前先发 NOOP 确认可用。
 	poolProbeAfter   = 20 * time.Second
 	poolProbeTimeout = 5 * time.Second

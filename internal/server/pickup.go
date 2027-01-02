@@ -200,7 +200,8 @@ func (s *Server) sharedPickupInbox(c *gin.Context) {
 		}()
 	}
 	withBody := showPage || c.Query("body") == "1" || c.Query("body") == "true"
-	messages, method, err := s.sharedMessages(target, page.Limit, page.Days, withBody)
+	folder := normalizePickupFolder(c.Query("folder"))
+	messages, method, err := s.sharedMessages(target, folder, page.Limit, page.Days, withBody)
 	if verification != nil {
 		switch <-verification {
 		case http.StatusBadGateway:
@@ -249,14 +250,25 @@ func activePickupAlias(aliases []hme.Alias, target pickupTarget) bool {
 	return false
 }
 
-func (s *Server) sharedMessages(target pickupTarget, limit, days int, body bool) ([]icloudmail.Message, string, error) {
+func normalizePickupFolder(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "inbox":
+		return "inbox"
+	case "junk", "spam":
+		return "junk"
+	default:
+		return "all"
+	}
+}
+
+func (s *Server) sharedMessages(target pickupTarget, folder string, limit, days int, body bool) ([]icloudmail.Message, string, error) {
 	if s.fetchSharedMessages != nil {
 		return s.fetchSharedMessages(target, limit, days, body)
 	}
 	if client, err := s.mgr.MailClient(target.AccountID); err == nil {
 		if err := client.Connect(); err == nil {
 			defer client.Disconnect()
-			messages, err := client.PickupByRecipient(target.Alias, limit, days, body)
+			messages, err := client.PickupByRecipientInFolder(target.Alias, folder, limit, days, body)
 			if err == nil {
 				return messages, "imap", nil
 			}

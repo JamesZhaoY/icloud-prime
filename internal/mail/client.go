@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -319,6 +320,62 @@ func (c *Client) FindByRecipientInFolderWithBodies(recipient string, folder stri
 	return c.findByRecipientInFolder(recipient, folder, limit, days, true)
 }
 
+// parallelFolderSlots 限制多文件夹并行拉取时的额外连接并发数，避免触及 Apple IMAP 单账号并发上限。
+var parallelFolderSlots = make(chan struct{}, 4)
+
+type folderScanResult struct {
+	messages []Message
+	err      error
+	fallback bool
+}
+
+func (c *Client) scanFolders(folders []string, scan func(cli *Client, folder string) ([]Message, error)) []folderScanResult {
+	results := make([]folderScanResult, len(folders))
+	if len(folders) == 0 {
+		return results
+	}
+	if len(folders) == 1 || c.pool == nil {
+		for i, name := range folders {
+			results[i].messages, results[i].err = scan(c, name)
+		}
+		return results
+	}
+
+	var wg sync.WaitGroup
+	for i := 1; i < len(folders); i++ {
+		idx := i
+		name := folders[i]
+		select {
+		case parallelFolderSlots <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-parallelFolderSlots }()
+				helper := NewPooledClient(c.appleID, c.appPassword, c.pool)
+				if err := helper.Connect(); err != nil {
+					results[idx].fallback = true
+					return
+				}
+				defer helper.Disconnect()
+				results[idx].messages, results[idx].err = scan(helper, name)
+			}()
+		default:
+			results[idx].fallback = true
+		}
+	}
+
+	results[0].messages, results[0].err = scan(c, folders[0])
+	wg.Wait()
+
+	for i := 1; i < len(folders); i++ {
+		if results[i].fallback {
+			results[i].fallback = false
+			results[i].messages, results[i].err = scan(c, folders[i])
+		}
+	}
+	return results
+}
+
 func (c *Client) findByRecipientInFolder(recipient string, folder string, limit int, days int, includeBody bool) ([]Message, error) {
 	if c.cli == nil {
 		return nil, fmt.Errorf("未连接")
@@ -332,16 +389,20 @@ func (c *Client) findByRecipientInFolder(recipient string, folder string, limit 
 		return nil, err
 	}
 
+	results := c.scanFolders(folders, func(cli *Client, name string) ([]Message, error) {
+		return cli.findByRecipientInMailbox(recipient, name, limit, days, includeBody)
+	})
+
 	var out []Message
 	var folderErrors []error
 	seen := map[string]bool{}
-	for _, name := range folders {
-		messages, err := c.findByRecipientInMailbox(recipient, name, limit, days, includeBody)
-		if err != nil {
-			folderErrors = append(folderErrors, fmt.Errorf("%s: %w", name, err))
+	for i, name := range folders {
+		res := results[i]
+		if res.err != nil {
+			folderErrors = append(folderErrors, fmt.Errorf("%s: %w", name, res.err))
 			continue
 		}
-		for _, m := range messages {
+		for _, m := range res.messages {
 			key := m.Folder + ":" + m.UID
 			if seen[key] {
 				continue
@@ -358,49 +419,150 @@ func (c *Client) findByRecipientInFolder(recipient string, folder string, limit 
 }
 
 func (c *Client) findByRecipientInMailbox(recipient string, folder string, limit int, days int, includeBody bool) ([]Message, error) {
-	// 先尝试服务端 TO 搜索；部分 Hide My Email 邮件会把收件人改成“隐藏邮件地址”，所以后面还有本地兜底。
-	if _, err := c.cli.Select(folder, true); err != nil {
+	// 先尝试服务端 TO/X-iCloud-HME 联合搜索；部分 Hide My Email 邮件会把收件人改写，未命中时再走轻量化两阶段兜底。
+	mbox, err := c.cli.Select(folder, true)
+	if err != nil {
 		return nil, err
+	}
+	if mbox.Messages == 0 {
+		return []Message{}, nil
 	}
 	uids, err := c.searchRecipientUIDs(recipient, days)
 	if err == nil && len(uids) > 0 {
 		return c.fetchByUIDs(uids, folder, limit, includeBody)
 	}
 
-	all, err := c.listMailbox(folder, limit*3, days, true)
-	if err != nil {
-		return nil, err
-	}
-	var out []Message
-	for _, m := range all {
-		if m.matches(recipient) {
-			out = append(out, m)
-			if len(out) >= limit {
-				break
-			}
-		}
-	}
-	return out, nil
+	return c.fallbackFindByRecipient(mbox, recipient, folder, limit, days, includeBody)
 }
 
 func (c *Client) searchRecipientUIDs(recipient string, days int) ([]uint32, error) {
-	headers := []string{"To", "Delivered-To", "X-Original-To", "Envelope-To"}
-	var lastErr error
-	for _, header := range headers {
-		criteria := imap.NewSearchCriteria()
-		criteria.Header.Add(header, recipient)
-		if days > 0 {
-			criteria.Since = time.Now().AddDate(0, 0, -days)
-		}
-		uids, err := c.cli.UidSearch(criteria)
-		if err == nil && len(uids) > 0 {
-			return uids, nil
-		}
-		if err != nil && lastErr == nil {
-			lastErr = err
+	to := imap.NewSearchCriteria()
+	to.Header.Add("To", recipient)
+	hme := imap.NewSearchCriteria()
+	hme.Header.Add(applePickupHeader, recipient)
+	combined := &imap.SearchCriteria{
+		Or: [][2]*imap.SearchCriteria{{to, hme}},
+	}
+	if days > 0 {
+		combined.Since = time.Now().AddDate(0, 0, -days)
+	}
+	uids, err := c.cli.UidSearch(combined)
+	if err == nil {
+		return uids, nil
+	}
+
+	// 部分兼容层不支持 OR 搜索时降级为单条 TO 搜索
+	fallback := imap.NewSearchCriteria()
+	fallback.Header.Add("To", recipient)
+	if days > 0 {
+		fallback.Since = time.Now().AddDate(0, 0, -days)
+	}
+	return c.cli.UidSearch(fallback)
+}
+
+// fallbackFindByRecipient 在服务端收件人搜索未命中时，避免重复 SELECT 和无差别下载完整正文：
+// 1) days>0 时先用 UID SEARCH SINCE 过滤时间窗口，空窗口直接返回；
+// 2) 第一阶段仅拉取 Envelope + 收件人相关头字段（几百字节/封）本地匹配；
+// 3) 仅在 includeBody=true 且存在命中邮件时，第二阶段按 UID 精确拉取 <=limit 封正文。
+func (c *Client) fallbackFindByRecipient(mbox *imap.MailboxStatus, recipient, folder string, limit, days int, includeBody bool) ([]Message, error) {
+	scanLimit := limit * 3
+	if scanLimit < 30 {
+		scanLimit = 30
+	}
+	if scanLimit > 90 {
+		scanLimit = 90
+	}
+
+	fetchFn := c.cli.Fetch
+	seqset := new(imap.SeqSet)
+	usedUIDFetch := false
+	if days > 0 {
+		sinceCriteria := imap.NewSearchCriteria()
+		sinceCriteria.Since = time.Now().AddDate(0, 0, -days)
+		if recentUIDs, err := c.cli.UidSearch(sinceCriteria); err == nil {
+			if len(recentUIDs) == 0 {
+				return []Message{}, nil
+			}
+			sort.Slice(recentUIDs, func(i, j int) bool { return recentUIDs[i] < recentUIDs[j] })
+			if len(recentUIDs) > scanLimit {
+				recentUIDs = recentUIDs[len(recentUIDs)-scanLimit:]
+			}
+			seqset.AddNum(recentUIDs...)
+			fetchFn = c.cli.UidFetch
+			usedUIDFetch = true
 		}
 	}
-	return nil, lastErr
+	if !usedUIDFetch {
+		from := uint32(1)
+		if uint32(scanLimit) < mbox.Messages {
+			from = mbox.Messages - uint32(scanLimit) + 1
+		}
+		seqset.AddRange(from, mbox.Messages)
+	}
+
+	section := &imap.BodySectionName{Peek: true}
+	section.Specifier = imap.HeaderSpecifier
+	section.Fields = append(append([]string(nil), pickupRecipientHeaders...), applePickupHeader)
+	items := []imap.FetchItem{
+		imap.FetchUid,
+		imap.FetchEnvelope,
+		imap.FetchInternalDate,
+		imap.FetchFlags,
+		section.FetchItem(),
+	}
+
+	stream := make(chan *imap.Message, scanLimit)
+	done := make(chan error, 1)
+	go func() {
+		done <- fetchFn(seqset, items, stream)
+	}()
+
+	var matched []Message
+	for msg := range stream {
+		m := toMessageSummary(msg, folder)
+		if days > 0 && olderThanDays(m.Date, days) {
+			continue
+		}
+		r := msg.GetBody(section)
+		if r == nil {
+			for _, lit := range msg.Body {
+				r = lit
+				break
+			}
+		}
+		if r != nil {
+			raw, _ := io.ReadAll(r)
+			if parsed, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil {
+				m.match = headersText(parsed.Header)
+			} else if len(raw) > 0 {
+				m.match = string(raw)
+			}
+		}
+		if m.matches(recipient) {
+			matched = append(matched, m)
+		}
+	}
+	if err := <-done; err != nil {
+		return nil, err
+	}
+	sortMessages(matched)
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	if !includeBody || len(matched) == 0 {
+		return matched, nil
+	}
+
+	matchedUIDs := make([]uint32, 0, len(matched))
+	for _, m := range matched {
+		if uid, err := strconv.ParseUint(m.UID, 10, 32); err == nil && uid != 0 {
+			matchedUIDs = append(matchedUIDs, uint32(uid))
+		}
+	}
+	if len(matchedUIDs) == 0 {
+		return matched, nil
+	}
+	return c.fetchByUIDs(matchedUIDs, folder, limit, true)
 }
 
 var pickupRecipientHeaders = []string{"To", "Cc", "Delivered-To", "X-Original-To", "Envelope-To", "X-Forwarded-To", "X-Apple-HME"}
@@ -410,16 +572,38 @@ const applePickupHeader = "X-iCloud-HME"
 var ErrPickupNeedsIMAP = errors.New("IMAP is required to verify individual pickup messages")
 
 func (c *Client) PickupByRecipient(recipient string, limit, days int, includeBody bool) ([]Message, error) {
+	return c.PickupByRecipientInFolder(recipient, "all", limit, days, includeBody)
+}
+
+// PickupByRecipientInFolder 按文件夹拉取并精确校验收件人邮件。
+// folder 支持 all（默认，INBOX+Junk）、inbox、junk。
+func (c *Client) PickupByRecipientInFolder(recipient, folder string, limit, days int, includeBody bool) ([]Message, error) {
 	if c.cli == nil {
 		return nil, fmt.Errorf("未连接")
 	}
+	if limit <= 0 {
+		limit = 1
+	}
+	var folders []string
+	switch strings.ToLower(strings.TrimSpace(folder)) {
+	case "inbox":
+		folders = []string{"INBOX"}
+	case "junk", "spam":
+		folders = []string{"Junk"}
+	default:
+		folders = []string{"INBOX", "Junk"}
+	}
+
+	results := c.scanFolders(folders, func(cli *Client, name string) ([]Message, error) {
+		return cli.pickupInFolder(name, recipient, limit, days, includeBody)
+	})
+
 	messages := make([]Message, 0, limit)
-	for _, folder := range []string{"INBOX", "Junk"} {
-		matches, err := c.pickupInFolder(folder, recipient, limit, days, includeBody)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", folder, err)
+	for i, name := range folders {
+		if results[i].err != nil {
+			return nil, fmt.Errorf("%s: %w", name, results[i].err)
 		}
-		messages = append(messages, matches...)
+		messages = append(messages, results[i].messages...)
 	}
 	sortMessages(messages)
 	return messages[:min(len(messages), limit)], nil
@@ -447,17 +631,53 @@ func (c *Client) pickupInFolder(folder, recipient string, limit, days int, inclu
 		}
 		seqset := new(imap.SeqSet)
 		seqset.AddNum(uids...)
-		matches, err := c.fetchPickup(c.cli.UidFetch, seqset, folder, recipient, since, includeBody)
-		if err != nil || len(matches) > 0 {
-			return matches, err
+		if !includeBody || len(uids) <= limit {
+			matches, err := c.fetchPickup(c.cli.UidFetch, seqset, folder, recipient, since, includeBody)
+			if err != nil || len(matches) > 0 {
+				return matches, err
+			}
+		} else {
+			// 候选 UID 多于 limit 时先只拉收件人头校验，避免下载 limit*3 封完整正文。
+			matches, err := c.fetchPickup(c.cli.UidFetch, seqset, folder, recipient, since, false)
+			if err != nil {
+				return nil, err
+			}
+			if len(matches) > 0 {
+				return c.fetchPickupBodies(matches, folder, recipient, since, limit)
+			}
 		}
 	}
+
+	fetchFn := c.cli.Fetch
 	seqset := new(imap.SeqSet)
-	seqset.AddRange(mailbox.Messages-min(mailbox.Messages, 90)+1, mailbox.Messages)
-	matches, err := c.fetchPickup(c.cli.Fetch, seqset, folder, recipient, since, false)
+	usedUIDFetch := false
+	if days > 0 {
+		sinceCriteria := imap.NewSearchCriteria()
+		sinceCriteria.Since = since
+		if recentUIDs, sErr := c.cli.UidSearch(sinceCriteria); sErr == nil {
+			if len(recentUIDs) == 0 {
+				return nil, nil
+			}
+			sort.Slice(recentUIDs, func(i, j int) bool { return recentUIDs[i] < recentUIDs[j] })
+			if len(recentUIDs) > 90 {
+				recentUIDs = recentUIDs[len(recentUIDs)-90:]
+			}
+			seqset.AddNum(recentUIDs...)
+			fetchFn = c.cli.UidFetch
+			usedUIDFetch = true
+		}
+	}
+	if !usedUIDFetch {
+		seqset.AddRange(mailbox.Messages-min(mailbox.Messages, 90)+1, mailbox.Messages)
+	}
+	matches, err := c.fetchPickup(fetchFn, seqset, folder, recipient, since, false)
 	if err != nil || !includeBody || len(matches) == 0 {
 		return matches, err
 	}
+	return c.fetchPickupBodies(matches, folder, recipient, since, limit)
+}
+
+func (c *Client) fetchPickupBodies(matches []Message, folder, recipient string, since time.Time, limit int) ([]Message, error) {
 	sortMessages(matches)
 	uidsToRead := new(imap.SeqSet)
 	for _, message := range matches[:min(len(matches), limit)] {
@@ -539,12 +759,14 @@ func (c *Client) fetchByUIDs(uids []uint32, folder string, limit int, includeBod
 	if len(uids) == 0 {
 		return []Message{}, nil
 	}
+	sortedUIDs := append([]uint32(nil), uids...)
+	sort.Slice(sortedUIDs, func(i, j int) bool { return sortedUIDs[i] < sortedUIDs[j] })
 	// 取最近 limit 条(UID 倒序)
-	if len(uids) > limit {
-		uids = uids[len(uids)-limit:]
+	if len(sortedUIDs) > limit {
+		sortedUIDs = sortedUIDs[len(sortedUIDs)-limit:]
 	}
 	seqset := new(imap.SeqSet)
-	for _, uid := range uids {
+	for _, uid := range sortedUIDs {
 		seqset.AddNum(uid)
 	}
 
